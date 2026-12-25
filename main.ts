@@ -33,6 +33,12 @@ import { runBars, type OrderInput } from './vendor/makefun-bars.ts';
 
 const CORE = ['SOL', 'WETH', 'JITOSOL', 'RAY'] as const;
 const CORE_WEIGHT = 0.16; // total core weight, split evenly over CORE
+// Per-name core weight (4% at the current 16%/4 names). Named explicitly
+// because the same figure is used both to seed the core on bar 0 and as
+// the standing rebalance target, and the two must never drift apart:
+// a core name that also joins the sleeve targets 4% + 20% = 24%, exactly
+// MAX_TARGET_WEIGHT, so the cap below binds only as a safety net.
+const CORE_PER_NAME_WEIGHT = CORE_WEIGHT / CORE.length;
 const SLEEVE_WEIGHT = 0.20; // target weight per capitulation name
 const SLEEVE_MAX_NAMES = 4;
 const LOOKBACK = 6; // hours for the capitulation signal
@@ -54,9 +60,17 @@ function recordCloses(state: { latest: Map<string, { c: string }> }, t: number):
       series = [];
       closes.set(symbol, series);
     }
+    // Guard against a non-positive or non-finite close: one bad print
+    // would poison every trailing return that spans it (a spurious
+    // -100% "capitulation", then a spurious recovery exit), so fall
+    // back to the last known close for that bar instead. On clean
+    // data this never triggers and behaviour is unchanged.
+    const parsed = Number(bar.c);
+    const lastKnown = series.length > 0 ? series[series.length - 1]! : parsed;
+    const close = Number.isFinite(parsed) && parsed > 0 ? parsed : lastKnown;
     // Fill any gap with the last known close so indices stay aligned to seq.
-    while (series.length < t) series.push(series.length > 0 ? series[series.length - 1]! : Number(bar.c));
-    series[t] = Number(bar.c);
+    while (series.length < t) series.push(series.length > 0 ? series[series.length - 1]! : close);
+    series[t] = close;
   }
 }
 
@@ -79,7 +93,7 @@ await runBars({
 
     // First tradable bar: establish the core.
     if (t === 0) {
-      const perName = BigInt(Math.floor((CORE_WEIGHT / CORE.length) * Number(equity)));
+      const perName = BigInt(Math.floor(CORE_PER_NAME_WEIGHT * Number(equity)));
       const orders: OrderInput[] = [];
       let budget = state.cash;
       for (const symbol of CORE) {
@@ -117,7 +131,7 @@ await runBars({
       const add = BigInt(Math.floor(weight * Number(equity)));
       targets.set(symbol, (targets.get(symbol) ?? 0n) + add);
     };
-    for (const symbol of CORE) if (state.symbols.has(symbol)) addTarget(symbol, CORE_WEIGHT / CORE.length);
+    for (const symbol of CORE) if (state.symbols.has(symbol)) addTarget(symbol, CORE_PER_NAME_WEIGHT);
     for (const symbol of sleeve) addTarget(symbol, SLEEVE_WEIGHT);
     const cap = BigInt(Math.floor(MAX_TARGET_WEIGHT * Number(equity)));
     for (const [symbol, target] of targets) if (target > cap) targets.set(symbol, cap);
